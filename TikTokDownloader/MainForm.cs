@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using System.Net.Http.Headers;
-using System.Text;
 using System.Text.RegularExpressions;
 
 namespace TikTokDownloader;
@@ -23,13 +21,10 @@ public sealed class MainForm : Form
     private CancellationTokenSource? _cts;
     private Process? _process;
 
-    private static readonly HttpClient Http = CreateHttpClient();
-
-    private string AppDataFolder =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TikTokDownloader");
-
-    private string YtDlpPath => Path.Combine(AppDataFolder, "yt-dlp.exe");
+    private string ToolsFolder => Path.Combine(AppContext.BaseDirectory, "tools");
+    private string YtDlpPath => Path.Combine(ToolsFolder, "yt-dlp.exe");
+    private string FfmpegPath => Path.Combine(ToolsFolder, "ffmpeg.exe");
+    private string FfprobePath => Path.Combine(ToolsFolder, "ffprobe.exe");
 
     public MainForm()
     {
@@ -48,19 +43,6 @@ public sealed class MainForm : Form
         FormClosing += (_, _) => StopCurrentProcess();
     }
 
-    private static HttpClient CreateHttpClient()
-    {
-        var client = new HttpClient
-        {
-            Timeout = TimeSpan.FromMinutes(10)
-        };
-        client.DefaultRequestHeaders.UserAgent.Add(
-            new ProductInfoHeaderValue("TikTokDownloader", "1.0"));
-        client.DefaultRequestHeaders.UserAgent.Add(
-            new ProductInfoHeaderValue("(Windows)"));
-        return client;
-    }
-
     private void BuildUi()
     {
         var title = new Label
@@ -74,7 +56,7 @@ public sealed class MainForm : Form
 
         var subtitle = new Label
         {
-            Text = "Скачивает лучшее доступное цельное MP4-видео без необходимости FFmpeg.",
+            Text = "Скачивает видео TikTok в максимальном доступном качестве и объединяет звук через FFmpeg.",
             AutoSize = true,
             Location = new Point(28, 62)
         };
@@ -207,69 +189,21 @@ public sealed class MainForm : Form
         }
     }
 
-    private async Task EnsureYtDlpAsync(CancellationToken token)
+    private void EnsureToolsAvailable()
     {
-        Directory.CreateDirectory(AppDataFolder);
+        var missing = new List<string>();
 
-        if (File.Exists(YtDlpPath) && new FileInfo(YtDlpPath).Length > 1_000_000)
+        if (!File.Exists(YtDlpPath)) missing.Add("tools\\yt-dlp.exe");
+        if (!File.Exists(FfmpegPath)) missing.Add("tools\\ffmpeg.exe");
+        if (!File.Exists(FfprobePath)) missing.Add("tools\\ffprobe.exe");
+
+        if (missing.Count == 0)
             return;
 
-        SetStatus("Первый запуск: скачиваю официальный yt-dlp.exe...");
-        AppendLog("Downloading yt-dlp.exe from GitHub...");
-
-        const string url =
-            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-
-        var tempPath = YtDlpPath + ".download";
-        if (File.Exists(tempPath))
-            File.Delete(tempPath);
-
-        using var response = await Http.GetAsync(
-            url,
-            HttpCompletionOption.ResponseHeadersRead,
-            token);
-
-        response.EnsureSuccessStatusCode();
-
-        var total = response.Content.Headers.ContentLength;
-        await using var input = await response.Content.ReadAsStreamAsync(token);
-        await using var output = new FileStream(
-            tempPath,
-            FileMode.Create,
-            FileAccess.Write,
-            FileShare.None,
-            81920,
-            true);
-
-        var buffer = new byte[81920];
-        long downloaded = 0;
-
-        while (true)
-        {
-            var read = await input.ReadAsync(buffer, token);
-            if (read == 0)
-                break;
-
-            await output.WriteAsync(buffer.AsMemory(0, read), token);
-            downloaded += read;
-
-            if (total is > 0)
-            {
-                var percent = (int)Math.Clamp(downloaded * 100 / total.Value, 0, 100);
-                SetProgress(percent);
-                SetStatus($"Скачиваю yt-dlp: {percent}%");
-            }
-        }
-
-        await output.FlushAsync(token);
-
-        if (new FileInfo(tempPath).Length < 1_000_000)
-            throw new InvalidOperationException(
-                "Файл yt-dlp скачался некорректно или был заблокирован антивирусом.");
-
-        File.Move(tempPath, YtDlpPath, true);
-        AppendLog($"yt-dlp saved to: {YtDlpPath}");
-        SetProgress(0);
+        throw new FileNotFoundException(
+            "В папке приложения отсутствуют необходимые файлы:\n" +
+            string.Join("\n", missing) +
+            "\n\nРаспакуй весь архив TikTokDownloader-Windows, а не запускай EXE прямо из ZIP.");
     }
 
     private async Task DownloadAsync()
@@ -295,7 +229,7 @@ public sealed class MainForm : Form
 
         try
         {
-            await EnsureYtDlpAsync(_cts!.Token);
+            EnsureToolsAvailable();
 
             var outputTemplate = Path.Combine(
                 folder,
@@ -311,8 +245,9 @@ public sealed class MainForm : Form
                 "--no-overwrites",
                 "--newline",
                 "--progress",
-                "-S", "res,fps,br",
-                "-f", "best[ext=mp4]/best",
+                "--ffmpeg-location", ToolsFolder,
+                "--merge-output-format", "mp4",
+                "-f", "bestvideo+bestaudio/best",
                 "-o", outputTemplate
             };
 
@@ -374,7 +309,7 @@ public sealed class MainForm : Form
 
         try
         {
-            await EnsureYtDlpAsync(_cts!.Token);
+            EnsureToolsAvailable();
 
             var arguments = new List<string>
             {
@@ -430,7 +365,7 @@ public sealed class MainForm : Form
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            WorkingDirectory = AppDataFolder
+            WorkingDirectory = AppContext.BaseDirectory
         };
 
         foreach (var argument in arguments)
