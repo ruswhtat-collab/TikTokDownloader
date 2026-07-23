@@ -22,9 +22,10 @@ public sealed class MainForm : Form
     private Process? _process;
 
     private string ToolsFolder => Path.Combine(AppContext.BaseDirectory, "tools");
+
     private string YtDlpPath => Path.Combine(ToolsFolder, "yt-dlp.exe");
+
     private string FfmpegPath => Path.Combine(ToolsFolder, "ffmpeg.exe");
-    private string FfprobePath => Path.Combine(ToolsFolder, "ffprobe.exe");
 
     public MainForm()
     {
@@ -56,7 +57,7 @@ public sealed class MainForm : Form
 
         var subtitle = new Label
         {
-            Text = "Скачивает видео TikTok в максимальном доступном качестве и объединяет звук через FFmpeg.",
+            Text = "Скачивает видео TikTok в максимальном качестве и объединяет звук через FFmpeg.",
             AutoSize = true,
             Location = new Point(28, 62)
         };
@@ -189,21 +190,19 @@ public sealed class MainForm : Form
         }
     }
 
-    private void EnsureToolsAvailable()
+    private void EnsureToolsExist()
     {
         var missing = new List<string>();
-
         if (!File.Exists(YtDlpPath)) missing.Add("tools\\yt-dlp.exe");
         if (!File.Exists(FfmpegPath)) missing.Add("tools\\ffmpeg.exe");
-        if (!File.Exists(FfprobePath)) missing.Add("tools\\ffprobe.exe");
 
-        if (missing.Count == 0)
-            return;
-
-        throw new FileNotFoundException(
-            "В папке приложения отсутствуют необходимые файлы:\n" +
-            string.Join("\n", missing) +
-            "\n\nРаспакуй весь архив TikTokDownloader-Windows, а не запускай EXE прямо из ZIP.");
+        if (missing.Count > 0)
+        {
+            throw new FileNotFoundException(
+                "В папке приложения отсутствуют необходимые файлы:\n" +
+                string.Join("\n", missing) +
+                "\n\nРаспакуй весь архив TikTokDownloader-Windows, а не запускай EXE отдельно.");
+        }
     }
 
     private async Task DownloadAsync()
@@ -229,7 +228,7 @@ public sealed class MainForm : Form
 
         try
         {
-            EnsureToolsAvailable();
+            EnsureToolsExist();
 
             var outputTemplate = Path.Combine(
                 folder,
@@ -246,8 +245,8 @@ public sealed class MainForm : Form
                 "--newline",
                 "--progress",
                 "--ffmpeg-location", ToolsFolder,
+                "-f", "bestvideo*+bestaudio/best",
                 "--merge-output-format", "mp4",
-                "-f", "bestvideo+bestaudio/best",
                 "-o", outputTemplate
             };
 
@@ -309,7 +308,7 @@ public sealed class MainForm : Form
 
         try
         {
-            EnsureToolsAvailable();
+            EnsureToolsExist();
 
             var arguments = new List<string>
             {
