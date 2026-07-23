@@ -237,24 +237,15 @@ public sealed class MainForm : Form
                 .Select(x => NormalizeDownloadedPath(x["FINAL_FILE=".Length..], folder))
                 .LastOrDefault(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path));
 
-            downloadedFile ??= FindDownloadedFile(
-                folder,
-                filesBeforeDownload,
-                downloadStartedUtc);
+            downloadedFile ??= FindDownloadedFile(folder, filesBeforeDownload, downloadStartedUtc);
 
             string finalFile = downloadedFile ?? "";
             if (_autoEditBox.Checked)
             {
                 if (string.IsNullOrWhiteSpace(downloadedFile) || !File.Exists(downloadedFile))
-                    throw new FileNotFoundException(
-                        "Видео скачано, но программа не смогла определить путь к файлу для автомонтажа. " +
-                        "Нажми «Открыть папку» и проверь, появился ли исходный MP4.");
+                    throw new FileNotFoundException("Видео скачано, но программа не смогла определить путь к файлу для автомонтажа.");
 
                 finalFile = await ApplyAutoEditAsync(downloadedFile, _cts.Token);
-            }
-            else if (string.IsNullOrWhiteSpace(finalFile))
-            {
-                finalFile = folder;
             }
 
             SetProgress(100);
@@ -278,21 +269,11 @@ public sealed class MainForm : Form
     private static string NormalizeDownloadedPath(string rawPath, string folder)
     {
         var path = rawPath.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(path)) return "";
+        if (!Path.IsPathRooted(path)) path = Path.Combine(folder, path);
 
-        if (string.IsNullOrWhiteSpace(path))
-            return "";
-
-        if (!Path.IsPathRooted(path))
-            path = Path.Combine(folder, path);
-
-        try
-        {
-            return Path.GetFullPath(path);
-        }
-        catch
-        {
-            return path;
-        }
+        try { return Path.GetFullPath(path); }
+        catch { return path; }
     }
 
     private static string? FindDownloadedFile(
@@ -311,10 +292,7 @@ public sealed class MainForm : Form
             .Where(file =>
             {
                 var fullPath = Path.GetFullPath(file.FullName);
-
-                if (!filesBeforeDownload.TryGetValue(fullPath, out var previousWriteTime))
-                    return true;
-
+                if (!filesBeforeDownload.TryGetValue(fullPath, out var previousWriteTime)) return true;
                 return file.LastWriteTimeUtc > previousWriteTime
                        || file.LastWriteTimeUtc >= downloadStartedUtc.AddSeconds(-3);
             })
@@ -322,6 +300,22 @@ public sealed class MainForm : Form
             .ThenByDescending(file => file.Length)
             .Select(file => file.FullName)
             .FirstOrDefault();
+    }
+
+    private static string GetUniqueOutputPath(string directory, string baseName)
+    {
+        var candidate = Path.Combine(directory, baseName + "_EDITED.mp4");
+        if (!File.Exists(candidate))
+            return candidate;
+
+        for (var index = 2; index < 10_000; index++)
+        {
+            candidate = Path.Combine(directory, $"{baseName}_EDITED_{index}.mp4");
+            if (!File.Exists(candidate))
+                return candidate;
+        }
+
+        throw new IOException("Не удалось подобрать свободное имя для обработанного файла.");
     }
 
     private async Task<string> ApplyAutoEditAsync(string inputFile, CancellationToken token)
@@ -340,10 +334,10 @@ public sealed class MainForm : Form
         var editedDuration = Math.Max(0.5, duration - trim * 2);
         var directory = Path.GetDirectoryName(inputFile)!;
         var name = Path.GetFileNameWithoutExtension(inputFile);
-        var outputFile = Path.Combine(directory, name + "_EDITED.mp4");
-        var tempFile = Path.Combine(directory, name + "_EDITED.tmp.mp4");
-        if (File.Exists(tempFile)) File.Delete(tempFile);
+        var outputFile = GetUniqueOutputPath(directory, name);
 
+        // FFmpeg записывает сразу в новый итоговый файл. Переименования через
+        // File.Move нет, а уникальное имя исключает конфликт с уже открытым файлом.
         var filter = "scale=iw*1.03:ih*1.03,crop=iw/1.03:ih/1.03,eq=contrast=1.035:saturation=1.06:brightness=0.008";
         var args = new List<string>
         {
@@ -351,14 +345,13 @@ public sealed class MainForm : Form
             "-t", editedDuration.ToString("0.###", CultureInfo.InvariantCulture),
             "-vf", filter,
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tempFile
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outputFile
         };
 
         var result = await RunProcessAsync(FfmpegPath, args, token);
-        if (result.ExitCode != 0 || !File.Exists(tempFile))
+        if (result.ExitCode != 0 || !File.Exists(outputFile))
             throw new InvalidOperationException($"FFmpeg завершился с кодом {result.ExitCode}. Причина показана в логе.");
 
-        File.Move(tempFile, outputFile, true);
         AppendLog($"Edited file: {outputFile}");
         return outputFile;
     }
