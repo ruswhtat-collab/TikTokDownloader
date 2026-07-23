@@ -3,9 +3,7 @@ name: Build Windows EXE
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
 
 jobs:
   build:
@@ -20,21 +18,59 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Restore
-        run: dotnet restore TikTokDownloader/TikTokDownloader.csproj
+      - name: Publish application
+        shell: pwsh
+        run: |
+          dotnet publish TikTokDownloader/TikTokDownloader.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=None `
+            -p:DebugSymbols=false `
+            -o publish
 
-      - name: Build EXE
-        run: >
-          dotnet publish TikTokDownloader/TikTokDownloader.csproj
-          -c Release
-          -r win-x64
-          --self-contained true
-          -p:PublishSingleFile=true
-          -p:EnableCompressionInSingleFile=true
-          -o publish
+      - name: Download yt-dlp and FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path publish/tools | Out-Null
 
-      - name: Upload EXE
+          Invoke-WebRequest `
+            -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' `
+            -OutFile 'publish/tools/yt-dlp.exe'
+
+          Invoke-WebRequest `
+            -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' `
+            -OutFile 'ffmpeg.zip'
+
+          Expand-Archive -Path 'ffmpeg.zip' -DestinationPath 'ffmpeg-temp' -Force
+
+          $ffmpeg = Get-ChildItem 'ffmpeg-temp' -Recurse -Filter 'ffmpeg.exe' |
+            Select-Object -First 1
+
+          $ffprobe = Get-ChildItem 'ffmpeg-temp' -Recurse -Filter 'ffprobe.exe' |
+            Select-Object -First 1
+
+          if (-not $ffmpeg -or -not $ffprobe) {
+            throw 'FFmpeg files were not found after extraction.'
+          }
+
+          Copy-Item $ffmpeg.FullName 'publish/tools/ffmpeg.exe'
+          Copy-Item $ffprobe.FullName 'publish/tools/ffprobe.exe'
+
+          if ((Get-Item 'publish/tools/yt-dlp.exe').Length -lt 1000000) {
+            throw 'yt-dlp.exe download is invalid.'
+          }
+
+          Get-ChildItem publish -Recurse |
+            Select-Object FullName, Length
+
+      - name: Upload ready program
         uses: actions/upload-artifact@v4
         with:
           name: TikTokDownloader-Windows
-          path: publish/
+          path: publish/**
+          if-no-files-found: error
+          compression-level: 6
