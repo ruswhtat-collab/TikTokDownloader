@@ -8,6 +8,8 @@ public sealed class MainForm : Form
     private readonly TextBox _urlBox = new();
     private readonly TextBox _folderBox = new();
     private readonly CheckBox _cookiesBox = new();
+    private readonly CheckBox _autoEditBox = new();
+    private readonly ComboBox _presetBox = new();
     private readonly Button _downloadButton = new();
     private readonly Button _cancelButton = new();
     private readonly Button _pasteButton = new();
@@ -20,6 +22,7 @@ public sealed class MainForm : Form
 
     private CancellationTokenSource? _cts;
     private Process? _process;
+    private string? _downloadedFilePath;
 
     private string ToolsFolder => Path.Combine(AppContext.BaseDirectory, "tools");
 
@@ -31,8 +34,8 @@ public sealed class MainForm : Form
     {
         Text = "TikTok Downloader";
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(820, 650);
-        MinimumSize = new Size(820, 650);
+        ClientSize = new Size(820, 700);
+        MinimumSize = new Size(820, 700);
         Font = new Font("Segoe UI", 10);
 
         BuildUi();
@@ -106,36 +109,49 @@ public sealed class MainForm : Form
         _cookiesBox.Location = new Point(30, 240);
         Controls.Add(_cookiesBox);
 
-        _progressBar.Location = new Point(30, 275);
+        _autoEditBox.Text = "Автоматическая обработка после скачивания";
+        _autoEditBox.AutoSize = true;
+        _autoEditBox.Checked = true;
+        _autoEditBox.Location = new Point(285, 240);
+        Controls.Add(_autoEditBox);
+
+        _presetBox.DropDownStyle = ComboBoxStyle.DropDownList;
+        _presetBox.Items.AddRange(new object[] { "Natural", "Cinematic", "Vivid" });
+        _presetBox.SelectedIndex = 0;
+        _presetBox.Location = new Point(620, 236);
+        _presetBox.Size = new Size(170, 30);
+        Controls.Add(_presetBox);
+
+        _progressBar.Location = new Point(30, 285);
         _progressBar.Size = new Size(760, 24);
         Controls.Add(_progressBar);
 
         _statusLabel.Text = "Готово к работе.";
-        _statusLabel.Location = new Point(30, 310);
+        _statusLabel.Location = new Point(30, 320);
         _statusLabel.Size = new Size(760, 25);
         Controls.Add(_statusLabel);
 
         _downloadButton.Text = "Скачать";
-        _downloadButton.Location = new Point(30, 350);
+        _downloadButton.Location = new Point(30, 360);
         _downloadButton.Size = new Size(125, 38);
         _downloadButton.Click += async (_, _) => await DownloadAsync();
         Controls.Add(_downloadButton);
 
         _cancelButton.Text = "Отмена";
-        _cancelButton.Location = new Point(165, 350);
+        _cancelButton.Location = new Point(165, 360);
         _cancelButton.Size = new Size(105, 38);
         _cancelButton.Enabled = false;
         _cancelButton.Click += (_, _) => CancelCurrentOperation();
         Controls.Add(_cancelButton);
 
         _formatsButton.Text = "Показать форматы";
-        _formatsButton.Location = new Point(280, 350);
+        _formatsButton.Location = new Point(280, 360);
         _formatsButton.Size = new Size(160, 38);
         _formatsButton.Click += async (_, _) => await ShowFormatsAsync();
         Controls.Add(_formatsButton);
 
         _openFolderButton.Text = "Открыть папку";
-        _openFolderButton.Location = new Point(450, 350);
+        _openFolderButton.Location = new Point(450, 360);
         _openFolderButton.Size = new Size(145, 38);
         _openFolderButton.Click += (_, _) => OpenFolder();
         Controls.Add(_openFolderButton);
@@ -143,14 +159,14 @@ public sealed class MainForm : Form
         var clearLogButton = new Button
         {
             Text = "Очистить лог",
-            Location = new Point(605, 350),
+            Location = new Point(605, 360),
             Size = new Size(125, 38)
         };
         clearLogButton.Click += (_, _) => _logBox.Clear();
         Controls.Add(clearLogButton);
 
-        _logBox.Location = new Point(30, 410);
-        _logBox.Size = new Size(760, 210);
+        _logBox.Location = new Point(30, 420);
+        _logBox.Size = new Size(760, 245);
         _logBox.Multiline = true;
         _logBox.ScrollBars = ScrollBars.Both;
         _logBox.ReadOnly = true;
@@ -224,6 +240,7 @@ public sealed class MainForm : Form
         }
 
         Directory.CreateDirectory(folder);
+        _downloadedFilePath = null;
         BeginOperation();
 
         try
@@ -247,6 +264,7 @@ public sealed class MainForm : Form
                 "--ffmpeg-location", ToolsFolder,
                 "-f", "bestvideo*+bestaudio/best",
                 "--merge-output-format", "mp4",
+                "--print", "after_move:__DOWNLOADED_FILE__%(filepath)s",
                 "-o", outputTemplate
             };
 
@@ -268,9 +286,22 @@ public sealed class MainForm : Form
                 throw new InvalidOperationException(
                     $"yt-dlp завершился с кодом {exitCode}. Полная причина показана в логе.");
 
+            string completionMessage;
+            if (_autoEditBox.Checked && !string.IsNullOrWhiteSpace(_downloadedFilePath))
+            {
+                SetProgress(0);
+                SetStatus("Обрабатываю видео...");
+                var editedPath = await AutoEditAsync(_downloadedFilePath, _presetBox.SelectedItem?.ToString() ?? "Natural", _cts.Token);
+                completionMessage = $"Исходник и обработанная версия сохранены в:\n{folder}\n\nОбработанный файл:\n{Path.GetFileName(editedPath)}";
+            }
+            else
+            {
+                completionMessage = $"Видео сохранено в:\n{folder}";
+            }
+
             SetProgress(100);
-            SetStatus("Готово. Видео сохранено.");
-            MessageBox.Show(this, $"Видео сохранено в:\n{folder}", "Готово",
+            SetStatus("Готово.");
+            MessageBox.Show(this, completionMessage, "Готово",
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (OperationCanceledException)
@@ -292,6 +323,85 @@ public sealed class MainForm : Form
         {
             EndOperation();
         }
+    }
+
+
+    private async Task<string> AutoEditAsync(string inputPath, string preset, CancellationToken token)
+    {
+        if (!File.Exists(inputPath))
+            throw new FileNotFoundException("Скачанный файл не найден для обработки.", inputPath);
+
+        var directory = Path.GetDirectoryName(inputPath) ?? throw new InvalidOperationException("Не удалось определить папку видео.");
+        var name = Path.GetFileNameWithoutExtension(inputPath);
+        var outputPath = Path.Combine(directory, $"{name}_EDITED.mp4");
+
+        var filter = preset switch
+        {
+            "Cinematic" => "trim=start=0.3,setpts=PTS-STARTPTS,crop=iw*0.96:ih*0.96,scale=trunc(iw/0.96/2)*2:trunc(ih/0.96/2)*2,eq=contrast=1.06:saturation=0.94:brightness=-0.01,unsharp=5:5:0.35:5:5:0.0",
+            "Vivid" => "trim=start=0.3,setpts=PTS-STARTPTS,crop=iw*0.97:ih*0.97,scale=trunc(iw/0.97/2)*2:trunc(ih/0.97/2)*2,eq=contrast=1.05:saturation=1.10:brightness=0.01,unsharp=5:5:0.30:5:5:0.0",
+            _ => "trim=start=0.3,setpts=PTS-STARTPTS,crop=iw*0.98:ih*0.98,scale=trunc(iw/0.98/2)*2:trunc(ih/0.98/2)*2,eq=contrast=1.02:saturation=1.03,unsharp=5:5:0.20:5:5:0.0"
+        };
+
+        var arguments = new List<string>
+        {
+            "-y",
+            "-i", inputPath,
+            "-vf", filter,
+            "-af", "atrim=start=0.3,asetpts=PTS-STARTPTS",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-movflags", "+faststart",
+            outputPath
+        };
+
+        AppendLog("");
+        AppendLog($"Auto edit preset: {preset}");
+        var exitCode = await RunExternalProcessAsync(FfmpegPath, arguments, token, line => AppendLog(line));
+        if (exitCode != 0)
+            throw new InvalidOperationException($"FFmpeg завершился с кодом {exitCode}. Причина показана в логе.");
+
+        return outputPath;
+    }
+
+    private async Task<int> RunExternalProcessAsync(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        CancellationToken token,
+        Action<string> onOutput)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = fileName,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = AppContext.BaseDirectory
+        };
+
+        foreach (var argument in arguments)
+            startInfo.ArgumentList.Add(argument);
+
+        _process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+        _process.OutputDataReceived += (_, e) => { if (e.Data is not null) onOutput(e.Data); };
+        _process.ErrorDataReceived += (_, e) => { if (e.Data is not null) onOutput(e.Data); };
+
+        if (!_process.Start())
+            throw new InvalidOperationException($"Не удалось запустить {Path.GetFileName(fileName)}.");
+
+        _process.BeginOutputReadLine();
+        _process.BeginErrorReadLine();
+
+        using var registration = token.Register(StopCurrentProcess);
+        await _process.WaitForExitAsync(token);
+        var exitCode = _process.ExitCode;
+        _process.Dispose();
+        _process = null;
+        return exitCode;
     }
 
     private async Task ShowFormatsAsync()
@@ -380,8 +490,16 @@ public sealed class MainForm : Form
         {
             if (e.Data is not null)
             {
-                AppendLog(e.Data);
-                ParseProgress(e.Data);
+                if (e.Data.StartsWith("__DOWNLOADED_FILE__", StringComparison.Ordinal))
+                {
+                    _downloadedFilePath = e.Data["__DOWNLOADED_FILE__".Length..].Trim();
+                    AppendLog($"Downloaded file: {_downloadedFilePath}");
+                }
+                else
+                {
+                    AppendLog(e.Data);
+                    ParseProgress(e.Data);
+                }
             }
         };
 
@@ -431,6 +549,8 @@ public sealed class MainForm : Form
         _cancelButton.Enabled = true;
         _pasteButton.Enabled = false;
         _folderButton.Enabled = false;
+        _autoEditBox.Enabled = false;
+        _presetBox.Enabled = false;
         SetProgress(0);
     }
 
@@ -444,6 +564,8 @@ public sealed class MainForm : Form
         _cancelButton.Enabled = false;
         _pasteButton.Enabled = true;
         _folderButton.Enabled = true;
+        _autoEditBox.Enabled = true;
+        _presetBox.Enabled = true;
     }
 
     private void CancelCurrentOperation()
