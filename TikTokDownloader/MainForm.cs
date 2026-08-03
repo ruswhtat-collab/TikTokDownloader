@@ -9,7 +9,7 @@ public sealed class MainForm : Form
     private readonly TextBox _urlBox = new();
     private readonly TextBox _folderBox = new();
     private readonly CheckBox _cookiesBox = new();
-    private readonly CheckBox _autoEditBox = new();
+    private readonly ComboBox _editModeBox = new();
     private readonly Button _downloadButton = new();
     private readonly Button _cancelButton = new();
     private readonly Button _pasteButton = new();
@@ -32,8 +32,8 @@ public sealed class MainForm : Form
     {
         Text = "TikTok Downloader + Auto Edit";
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(820, 690);
-        MinimumSize = new Size(820, 690);
+        ClientSize = new Size(820, 730);
+        MinimumSize = new Size(820, 730);
         Font = new Font("Segoe UI", 10);
 
         BuildUi();
@@ -57,7 +57,7 @@ public sealed class MainForm : Form
 
         Controls.Add(new Label
         {
-            Text = "Скачивает видео и при необходимости применяет лёгкий монтаж без текста.",
+            Text = "Скачивает видео и применяет выбранный режим автоматического монтажа.",
             AutoSize = true,
             Location = new Point(28, 62)
         });
@@ -94,52 +94,65 @@ public sealed class MainForm : Form
         _cookiesBox.Location = new Point(30, 238);
         Controls.Add(_cookiesBox);
 
-        _autoEditBox.Text = "Автомонтаж после скачивания (обрезка краёв + лёгкий zoom + цвет)";
-        _autoEditBox.AutoSize = true;
-        _autoEditBox.Checked = true;
-        _autoEditBox.Location = new Point(30, 268);
-        Controls.Add(_autoEditBox);
+        Controls.Add(new Label
+        {
+            Text = "Режим обработки:",
+            AutoSize = true,
+            Location = new Point(30, 270)
+        });
 
-        _progressBar.Location = new Point(30, 305);
+        _editModeBox.DropDownStyle = ComboBoxStyle.DropDownList;
+        _editModeBox.Location = new Point(175, 265);
+        _editModeBox.Size = new Size(495, 28);
+        _editModeBox.Items.AddRange(new object[]
+        {
+            "Без обработки",
+            "Лёгкий монтаж (со звуком)",
+            "Обратный порядок целых сцен (без звука)"
+        });
+        _editModeBox.SelectedIndex = 2;
+        Controls.Add(_editModeBox);
+
+        _progressBar.Location = new Point(30, 315);
         _progressBar.Size = new Size(760, 24);
         Controls.Add(_progressBar);
 
         _statusLabel.Text = "Готово к работе.";
-        _statusLabel.Location = new Point(30, 340);
+        _statusLabel.Location = new Point(30, 350);
         _statusLabel.Size = new Size(760, 25);
         Controls.Add(_statusLabel);
 
         _downloadButton.Text = "Скачать";
-        _downloadButton.Location = new Point(30, 380);
+        _downloadButton.Location = new Point(30, 390);
         _downloadButton.Size = new Size(125, 38);
         _downloadButton.Click += async (_, _) => await DownloadAsync();
         Controls.Add(_downloadButton);
 
         _cancelButton.Text = "Отмена";
-        _cancelButton.Location = new Point(165, 380);
+        _cancelButton.Location = new Point(165, 390);
         _cancelButton.Size = new Size(105, 38);
         _cancelButton.Enabled = false;
         _cancelButton.Click += (_, _) => CancelCurrentOperation();
         Controls.Add(_cancelButton);
 
         _formatsButton.Text = "Показать форматы";
-        _formatsButton.Location = new Point(280, 380);
+        _formatsButton.Location = new Point(280, 390);
         _formatsButton.Size = new Size(160, 38);
         _formatsButton.Click += async (_, _) => await ShowFormatsAsync();
         Controls.Add(_formatsButton);
 
         _openFolderButton.Text = "Открыть папку";
-        _openFolderButton.Location = new Point(450, 380);
+        _openFolderButton.Location = new Point(450, 390);
         _openFolderButton.Size = new Size(145, 38);
         _openFolderButton.Click += (_, _) => OpenFolder();
         Controls.Add(_openFolderButton);
 
-        var clearLogButton = new Button { Text = "Очистить лог", Location = new Point(605, 380), Size = new Size(125, 38) };
+        var clearLogButton = new Button { Text = "Очистить лог", Location = new Point(605, 390), Size = new Size(125, 38) };
         clearLogButton.Click += (_, _) => _logBox.Clear();
         Controls.Add(clearLogButton);
 
-        _logBox.Location = new Point(30, 440);
-        _logBox.Size = new Size(760, 220);
+        _logBox.Location = new Point(30, 450);
+        _logBox.Size = new Size(760, 250);
         _logBox.Multiline = true;
         _logBox.ScrollBars = ScrollBars.Both;
         _logBox.ReadOnly = true;
@@ -240,16 +253,20 @@ public sealed class MainForm : Form
             downloadedFile ??= FindDownloadedFile(folder, filesBeforeDownload, downloadStartedUtc);
 
             string finalFile = downloadedFile ?? "";
-            if (_autoEditBox.Checked)
+            var editMode = _editModeBox.SelectedIndex;
+
+            if (editMode != 0)
             {
                 if (string.IsNullOrWhiteSpace(downloadedFile) || !File.Exists(downloadedFile))
-                    throw new FileNotFoundException("Видео скачано, но программа не смогла определить путь к файлу для автомонтажа.");
+                    throw new FileNotFoundException("Видео скачано, но программа не смогла определить путь к файлу для обработки.");
 
-                finalFile = await ApplyAutoEditAsync(downloadedFile, _cts.Token);
+                finalFile = editMode == 2
+                    ? await ApplyReverseScenesEditAsync(downloadedFile, _cts.Token)
+                    : await ApplyAutoEditAsync(downloadedFile, _cts.Token);
             }
 
             SetProgress(100);
-            SetStatus(_autoEditBox.Checked ? "Готово. Монтаж применён." : "Готово. Видео сохранено.");
+            SetStatus(editMode == 0 ? "Готово. Видео сохранено." : "Готово. Монтаж применён.");
             MessageBox.Show(this, $"Готовый файл:\n{finalFile}", "Готово", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (OperationCanceledException)
@@ -302,15 +319,15 @@ public sealed class MainForm : Form
             .FirstOrDefault();
     }
 
-    private static string GetUniqueOutputPath(string directory, string baseName)
+    private static string GetUniqueOutputPath(string directory, string baseName, string suffix = "_EDITED")
     {
-        var candidate = Path.Combine(directory, baseName + "_EDITED.mp4");
+        var candidate = Path.Combine(directory, baseName + suffix + ".mp4");
         if (!File.Exists(candidate))
             return candidate;
 
         for (var index = 2; index < 10_000; index++)
         {
-            candidate = Path.Combine(directory, $"{baseName}_EDITED_{index}.mp4");
+            candidate = Path.Combine(directory, $"{baseName}{suffix}_{index}.mp4");
             if (!File.Exists(candidate))
                 return candidate;
         }
@@ -354,6 +371,169 @@ public sealed class MainForm : Form
 
         AppendLog($"Edited file: {outputFile}");
         return outputFile;
+    }
+
+    private async Task<string> ApplyReverseScenesEditAsync(string inputFile, CancellationToken token)
+    {
+        SetStatus("Определяю границы сцен...");
+        SetProgress(0);
+        AppendLog("");
+        AppendLog("Detecting scene changes...");
+
+        var duration = await GetVideoDurationAsync(inputFile, token);
+        var sceneChanges = await DetectSceneChangesAsync(inputFile, duration, token);
+        var boundaries = BuildSceneBoundaries(sceneChanges, duration, 0.60);
+
+        AppendLog($"Detected complete scenes: {boundaries.Count - 1}");
+        for (var index = 0; index < boundaries.Count - 1; index++)
+            AppendLog($"  Scene {index + 1}: {boundaries[index]:0.###} - {boundaries[index + 1]:0.###} sec");
+
+        var directory = Path.GetDirectoryName(inputFile)!;
+        var name = Path.GetFileNameWithoutExtension(inputFile);
+        var outputFile = GetUniqueOutputPath(directory, name, "_SCENES_REVERSED_MUTED");
+
+        SetStatus(boundaries.Count > 2
+            ? "Переставляю целые сцены..."
+            : "Склеек не найдено: создаю версию без звука...");
+
+        var filterParts = new List<string>();
+        var reversedLabels = new List<string>();
+        var sceneCount = boundaries.Count - 1;
+
+        for (var index = 0; index < sceneCount; index++)
+        {
+            var start = boundaries[index].ToString("0.######", CultureInfo.InvariantCulture);
+            var end = boundaries[index + 1].ToString("0.######", CultureInfo.InvariantCulture);
+            filterParts.Add($"[0:v]trim=start={start}:end={end},setpts=PTS-STARTPTS[scene{index}]");
+        }
+
+        for (var index = sceneCount - 1; index >= 0; index--)
+            reversedLabels.Add($"[scene{index}]");
+
+        filterParts.Add(
+            string.Concat(reversedLabels) +
+            $"concat=n={sceneCount}:v=1:a=0," +
+            "scale=trunc(iw*1.03/2)*2:trunc(ih*1.03/2)*2," +
+            "crop=trunc(iw/1.03/2)*2:trunc(ih/1.03/2)*2," +
+            "eq=contrast=1.035:saturation=1.06:brightness=0.008[vout]");
+
+        var filterComplex = string.Join(";", filterParts);
+        var args = new List<string>
+        {
+            "-y", "-i", inputFile,
+            "-filter_complex", filterComplex,
+            "-map", "[vout]",
+            "-an",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            outputFile
+        };
+
+        var result = await RunProcessAsync(FfmpegPath, args, token);
+        if (result.ExitCode != 0 || !File.Exists(outputFile) || new FileInfo(outputFile).Length == 0)
+            throw new InvalidOperationException($"FFmpeg завершился с кодом {result.ExitCode}. Причина показана в логе.");
+
+        AppendLog($"Reverse-scenes file: {outputFile}");
+        return outputFile;
+    }
+
+    private async Task<double> GetVideoDurationAsync(string inputFile, CancellationToken token)
+    {
+        var result = await RunProcessAsync(
+            FfprobePath,
+            new[]
+            {
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                inputFile
+            },
+            token);
+
+        var durationText = result.OutputLines
+            .Select(line => line.Trim())
+            .LastOrDefault(line => double.TryParse(
+                line,
+                NumberStyles.Float,
+                CultureInfo.InvariantCulture,
+                out _));
+
+        if (result.ExitCode != 0 || durationText is null ||
+            !double.TryParse(durationText, NumberStyles.Float, CultureInfo.InvariantCulture, out var duration) ||
+            duration <= 0)
+        {
+            throw new InvalidOperationException("Не удалось определить длительность видео.");
+        }
+
+        return duration;
+    }
+
+    private async Task<List<double>> DetectSceneChangesAsync(
+        string inputFile,
+        double duration,
+        CancellationToken token)
+    {
+        const double sceneThreshold = 0.32;
+        var result = await RunProcessAsync(
+            FfmpegPath,
+            new[]
+            {
+                "-hide_banner",
+                "-i", inputFile,
+                "-vf", $"select='gt(scene,{sceneThreshold.ToString(CultureInfo.InvariantCulture)})',showinfo",
+                "-an",
+                "-f", "null",
+                "-"
+            },
+            token);
+
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException("FFmpeg не смог проанализировать границы сцен. Причина показана в логе.");
+
+        var values = new List<double>();
+        var regex = new Regex(@"pts_time:(?<time>\d+(?:\.\d+)?)", RegexOptions.CultureInvariant);
+
+        foreach (var line in result.OutputLines)
+        {
+            var match = regex.Match(line);
+            if (!match.Success)
+                continue;
+
+            if (double.TryParse(
+                    match.Groups["time"].Value,
+                    NumberStyles.Float,
+                    CultureInfo.InvariantCulture,
+                    out var time) &&
+                time > 0.05 && time < duration - 0.05)
+            {
+                values.Add(time);
+            }
+        }
+
+        return values
+            .Distinct()
+            .OrderBy(value => value)
+            .ToList();
+    }
+
+    private static List<double> BuildSceneBoundaries(
+        IEnumerable<double> detectedChanges,
+        double duration,
+        double minimumSceneLength)
+    {
+        var boundaries = new List<double> { 0.0 };
+
+        foreach (var change in detectedChanges.OrderBy(value => value))
+        {
+            if (change - boundaries[^1] >= minimumSceneLength)
+                boundaries.Add(change);
+        }
+
+        if (boundaries.Count > 1 && duration - boundaries[^1] < minimumSceneLength)
+            boundaries.RemoveAt(boundaries.Count - 1);
+
+        boundaries.Add(duration);
+        return boundaries;
     }
 
     private async Task ShowFormatsAsync()
@@ -411,7 +591,12 @@ public sealed class MainForm : Form
             AppendLog(e.Data);
             stdoutHandler?.Invoke(e.Data);
         };
-        _process.ErrorDataReceived += (_, e) => { if (e.Data is not null) AppendLog(e.Data); };
+        _process.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is null) return;
+            lock (lineLock) lines.Add(e.Data);
+            AppendLog(e.Data);
+        };
 
         if (!_process.Start()) throw new InvalidOperationException($"Не удалось запустить {Path.GetFileName(executable)}.");
         _process.BeginOutputReadLine();
@@ -440,7 +625,7 @@ public sealed class MainForm : Form
     {
         _cts = new CancellationTokenSource();
         _downloadButton.Enabled = false; _formatsButton.Enabled = false; _cancelButton.Enabled = true;
-        _pasteButton.Enabled = false; _folderButton.Enabled = false; _autoEditBox.Enabled = false;
+        _pasteButton.Enabled = false; _folderButton.Enabled = false; _editModeBox.Enabled = false;
         SetProgress(0);
     }
 
@@ -448,7 +633,7 @@ public sealed class MainForm : Form
     {
         _cts?.Dispose(); _cts = null;
         _downloadButton.Enabled = true; _formatsButton.Enabled = true; _cancelButton.Enabled = false;
-        _pasteButton.Enabled = true; _folderButton.Enabled = true; _autoEditBox.Enabled = true;
+        _pasteButton.Enabled = true; _folderButton.Enabled = true; _editModeBox.Enabled = true;
     }
 
     private void CancelCurrentOperation() { _cts?.Cancel(); StopCurrentProcess(); }
