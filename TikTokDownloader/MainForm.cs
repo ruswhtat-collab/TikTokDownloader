@@ -32,6 +32,8 @@ public sealed class MainForm : Form
     private string YtDlpUpdateMarkerPath => Path.Combine(ToolsFolder, "yt-dlp-last-check.txt");
     private const string LatestYtDlpUrl =
         "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+    private const string NightlyYtDlpUrl =
+        "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp.exe";
     private string FfmpegPath => Path.Combine(ToolsFolder, "ffmpeg.exe");
     private string FfprobePath => Path.Combine(ToolsFolder, "ffprobe.exe");
 
@@ -385,8 +387,8 @@ public sealed class MainForm : Form
 
     private async Task DownloadAsync()
     {
-        var url = _urlBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(url))
+        var originalUrl = _urlBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(originalUrl))
         {
             MessageBox.Show(this, "Вставь ссылку TikTok.", "Нет ссылки", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
@@ -415,38 +417,20 @@ public sealed class MainForm : Form
                     StringComparer.OrdinalIgnoreCase);
 
             var downloadStartedUtc = DateTime.UtcNow;
+            var normalizedUrl = NormalizeTikTokUrl(originalUrl);
             var outputTemplate = Path.Combine(folder, "%(uploader)s - %(title).100B - %(id)s.%(ext)s");
-            var arguments = new List<string>
-            {
-                "--no-playlist", "--windows-filenames", "--retries", "10", "--fragment-retries", "10",
-                "--continue", "--no-overwrites", "--newline", "--progress",
-                "--ffmpeg-location", ToolsFolder,
-                "-f", "bestvideo*+bestaudio/best", "--merge-output-format", "mp4",
-                "--print", "after_move:FINAL_FILE=%(filepath)s", "-o", outputTemplate
-            };
-
-            if (_cookiesBox.Checked)
-            {
-                arguments.Add("--cookies-from-browser");
-                arguments.Add("chrome");
-            }
-            arguments.Add(url);
 
             SetStatus("Скачиваю видео...");
             AppendLog("");
             AppendLog("Starting yt-dlp...");
-            var result = await RunProcessAsync(YtDlpPath, arguments, _cts!.Token, ParseProgress);
 
-            if (result.ExitCode != 0 && result.OutputLines.Any(line =>
-                    line.Contains("Unable to extract universal data for rehydration", StringComparison.OrdinalIgnoreCase)))
-            {
-                AppendLog("TikTok extractor error detected. Forcing yt-dlp update and retrying once...");
-                await EnsureYtDlpUpToDateAsync(_cts.Token, forceCheck: true);
-                result = await RunProcessAsync(YtDlpPath, arguments, _cts.Token, ParseProgress);
-            }
+            var result = await TryDownloadWithFallbacksAsync(
+                normalizedUrl,
+                outputTemplate,
+                _cts.Token);
 
             if (result.ExitCode != 0)
-                throw new InvalidOperationException($"yt-dlp завершился с кодом {result.ExitCode}. Причина показана в логе.");
+                ThrowFriendlyDownloadError(result);
 
             var downloadedFile = result.OutputLines
                 .Where(x => x.StartsWith("FINAL_FILE=", StringComparison.Ordinal))
@@ -484,6 +468,172 @@ public sealed class MainForm : Form
             MessageBox.Show(this, ex.Message + "\n\nСмотри полный текст ошибки в нижнем окне.", "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally { EndOperation(); }
+    }
+
+    private static string NormalizeTikTokUrl(string url)
+    {
+        var trimmed = url.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            return trimmed;
+
+        // Удаляем рекламные и webapp-параметры. ID ролика и путь остаются прежними.
+        return uri.GetLeftPart(UriPartial.Path);
+    }
+
+    private List<string> CreateDownloadArguments(
+        string url,
+        string outputTemplate,
+        string? apiHostname = null)
+    {
+        var arguments = new List<string>
+        {
+            "--no-playlist", "--windows-filenames",
+            "--retries", "10", "--fragment-retries", "10",
+            "--retry-sleep", "1:2", "--continue", "--no-overwrites",
+            "--newline", "--progress", "--ffmpeg-location", ToolsFolder,
+            "-f", "bestvideo*+bestaudio/best", "--merge-output-format", "mp4",
+            "--print", "after_move:FINAL_FILE=%(filepath)s", "-o", outputTemplate
+        };
+
+        if (!string.IsNullOrWhiteSpace(apiHostname))
+        {
+            arguments.Add("--extractor-args");
+            arguments.Add($"tiktok:api_hostname={apiHostname}");
+        }
+
+        if (_cookiesBox.Checked)
+        {
+            arguments.Add("--cookies-from-browser");
+            arguments.Add("chrome");
+        }
+
+        arguments.Add(url);
+        return arguments;
+    }
+
+    private async Task<ProcessResult> TryDownloadWithFallbacksAsync(
+        string url,
+        string outputTemplate,
+        CancellationToken token)
+    {
+        var attempts = new (string Name, string? ApiHostname)[]
+        {
+            ("обычный веб-режим", null),
+            ("резервный TikTok API №1", "api22-normal-c-useast2a.tiktokv.com"),
+            ("резервный TikTok API №2", "api16-normal-c-useast1a.tiktokv.com")
+        };
+
+        ProcessResult? lastResult = null;
+
+        for (var index = 0; index < attempts.Length; index++)
+        {
+            var attempt = attempts[index];
+            AppendLog($"Attempt {index + 1}/{attempts.Length}: {attempt.Name}");
+            lastResult = await RunProcessAsync(
+                YtDlpPath,
+                CreateDownloadArguments(url, outputTemplate, attempt.ApiHostname),
+                token,
+                ParseProgress);
+
+            if (lastResult.ExitCode == 0)
+                return lastResult;
+
+            if (ContainsCookieDatabaseError(lastResult))
+                return lastResult;
+
+            if (index == 0 && ContainsExtractorBreakage(lastResult))
+            {
+                AppendLog("TikTok extractor error detected. Installing latest nightly yt-dlp and retrying...");
+                await InstallYtDlpFromUrlAsync(NightlyYtDlpUrl, token);
+            }
+
+            if (ContainsDefinitiveUnavailableStatus(lastResult))
+                return lastResult;
+        }
+
+        return lastResult ?? new ProcessResult(1, new List<string> { "Не удалось запустить загрузку." });
+    }
+
+    private static bool ContainsExtractorBreakage(ProcessResult result) =>
+        result.OutputLines.Any(line =>
+            line.Contains("Unable to extract universal data for rehydration", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Failed to parse JSON", StringComparison.OrdinalIgnoreCase));
+
+    private static bool ContainsCookieDatabaseError(ProcessResult result) =>
+        result.OutputLines.Any(line =>
+            line.Contains("Could not copy Chrome cookie database", StringComparison.OrdinalIgnoreCase));
+
+    private static bool ContainsDefinitiveUnavailableStatus(ProcessResult result) =>
+        result.OutputLines.Any(line =>
+            line.Contains("status code 10231", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("private video", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Video not available", StringComparison.OrdinalIgnoreCase));
+
+    private static void ThrowFriendlyDownloadError(ProcessResult result)
+    {
+        var fullLog = string.Join("\n", result.OutputLines);
+
+        if (fullLog.Contains("Could not copy Chrome cookie database", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "Не удалось прочитать cookies Chrome. Полностью закрой Chrome через Диспетчер задач " +
+                "или сними галочку «Использовать cookies из Chrome» и повтори попытку.");
+
+        if (fullLog.Contains("status code 10231", StringComparison.OrdinalIgnoreCase) ||
+            fullLog.Contains("Video not available", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "TikTok не отдаёт этот ролик текущему IP/региону или без авторизации. " +
+                "Проверь, открывается ли ролик в обычном браузере без входа. " +
+                "Если он доступен только твоему профилю, включи cookies из обычного Chrome.");
+
+        if (fullLog.Contains("This post may not be comfortable for some audiences", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "TikTok ограничил ролик предупреждением для чувствительного контента. " +
+                "Для такого видео может понадобиться авторизация через cookies Chrome.");
+
+        throw new InvalidOperationException(
+            $"yt-dlp завершился с кодом {result.ExitCode}. Полная причина показана в логе.");
+    }
+
+    private async Task InstallYtDlpFromUrlAsync(string url, CancellationToken token)
+    {
+        Directory.CreateDirectory(ToolsFolder);
+        var tempPath = YtDlpPath + ".nightly.download";
+
+        try
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+
+            SetStatus("Устанавливаю свежий nightly yt-dlp...");
+            using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
+            response.EnsureSuccessStatusCode();
+
+            await using (var input = await response.Content.ReadAsStreamAsync(token))
+            await using (var output = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+            {
+                await input.CopyToAsync(output, token);
+                await output.FlushAsync(token);
+            }
+
+            if (!File.Exists(tempPath) || new FileInfo(tempPath).Length <= 1_000_000)
+                throw new InvalidOperationException("Nightly yt-dlp скачался некорректно.");
+
+            File.Move(tempPath, YtDlpPath, overwrite: true);
+            File.WriteAllText(
+                YtDlpUpdateMarkerPath,
+                DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+            AppendLog($"Nightly yt-dlp installed: {YtDlpPath}");
+            SetProgress(0);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                    File.Delete(tempPath);
+            }
+            catch { }
+        }
     }
 
     private static string NormalizeDownloadedPath(string rawPath, string folder)
