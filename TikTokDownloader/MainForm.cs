@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net.Http.Headers;
 using System.Text.RegularExpressions;
 
 namespace TikTokDownloader;
@@ -23,8 +24,14 @@ public sealed class MainForm : Form
     private CancellationTokenSource? _cts;
     private Process? _process;
 
+    private static readonly HttpClient Http = CreateHttpClient();
+    private readonly SemaphoreSlim _ytDlpUpdateLock = new(1, 1);
+
     private string ToolsFolder => Path.Combine(AppContext.BaseDirectory, "tools");
     private string YtDlpPath => Path.Combine(ToolsFolder, "yt-dlp.exe");
+    private string YtDlpUpdateMarkerPath => Path.Combine(ToolsFolder, "yt-dlp-last-check.txt");
+    private const string LatestYtDlpUrl =
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
     private string FfmpegPath => Path.Combine(ToolsFolder, "ffmpeg.exe");
     private string FfprobePath => Path.Combine(ToolsFolder, "ffprobe.exe");
 
@@ -43,6 +50,20 @@ public sealed class MainForm : Form
             "TikTok Downloads");
 
         FormClosing += (_, _) => StopCurrentProcess();
+        Shown += async (_, _) => await CheckForYtDlpUpdateOnStartupAsync();
+    }
+
+    private static HttpClient CreateHttpClient()
+    {
+        var client = new HttpClient
+        {
+            Timeout = TimeSpan.FromMinutes(5)
+        };
+        client.DefaultRequestHeaders.UserAgent.Add(
+            new ProductInfoHeaderValue("TikTokDownloader", "2.0"));
+        client.DefaultRequestHeaders.UserAgent.Add(
+            new ProductInfoHeaderValue("(Windows)"));
+        return client;
     }
 
     private void BuildUi()
@@ -180,14 +201,186 @@ public sealed class MainForm : Form
         }
     }
 
-    private void EnsureToolsExist()
+    private void EnsureMediaToolsExist()
     {
         var missing = new List<string>();
-        if (!File.Exists(YtDlpPath)) missing.Add("tools\\yt-dlp.exe");
         if (!File.Exists(FfmpegPath)) missing.Add("tools\\ffmpeg.exe");
         if (!File.Exists(FfprobePath)) missing.Add("tools\\ffprobe.exe");
         if (missing.Count > 0)
-            throw new FileNotFoundException("Отсутствуют необходимые файлы:\n" + string.Join("\n", missing) + "\n\nРаспакуй весь архив целиком.");
+            throw new FileNotFoundException(
+                "Отсутствуют необходимые файлы:\n" +
+                string.Join("\n", missing) +
+                "\n\nРаспакуй весь архив целиком.");
+    }
+
+    private async Task CheckForYtDlpUpdateOnStartupAsync()
+    {
+        try
+        {
+            await EnsureYtDlpUpToDateAsync(CancellationToken.None, forceCheck: false);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Не удалось проверить обновление yt-dlp: {ex.Message}");
+            if (!IsValidYtDlpFile())
+            {
+                SetStatus("Не удалось подготовить yt-dlp.");
+                MessageBox.Show(
+                    this,
+                    "Не удалось скачать yt-dlp. Проверь подключение к интернету и повтори запуск.\n\n" + ex.Message,
+                    "Ошибка обновления",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+            else
+            {
+                SetStatus("Готово к работе. Проверка обновления не удалась, используется текущая версия.");
+            }
+        }
+    }
+
+    private bool IsValidYtDlpFile()
+    {
+        try
+        {
+            return File.Exists(YtDlpPath) && new FileInfo(YtDlpPath).Length > 1_000_000;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool WasYtDlpCheckedRecently()
+    {
+        try
+        {
+            if (!File.Exists(YtDlpUpdateMarkerPath))
+                return false;
+
+            var text = File.ReadAllText(YtDlpUpdateMarkerPath).Trim();
+            return DateTimeOffset.TryParse(
+                       text,
+                       CultureInfo.InvariantCulture,
+                       DateTimeStyles.RoundtripKind,
+                       out var checkedAt)
+                   && DateTimeOffset.UtcNow - checkedAt < TimeSpan.FromHours(12);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task EnsureYtDlpUpToDateAsync(
+        CancellationToken token,
+        bool forceCheck)
+    {
+        Directory.CreateDirectory(ToolsFolder);
+
+        if (!forceCheck && IsValidYtDlpFile() && WasYtDlpCheckedRecently())
+            return;
+
+        await _ytDlpUpdateLock.WaitAsync(token);
+        try
+        {
+            if (!forceCheck && IsValidYtDlpFile() && WasYtDlpCheckedRecently())
+                return;
+
+            var hadWorkingVersion = IsValidYtDlpFile();
+            var tempPath = YtDlpPath + ".download";
+
+            try
+            {
+                SetStatus(hadWorkingVersion
+                    ? "Проверяю обновление yt-dlp..."
+                    : "Скачиваю yt-dlp...");
+                AppendLog("");
+                AppendLog("Checking latest yt-dlp...");
+
+                if (File.Exists(tempPath))
+                    File.Delete(tempPath);
+
+                using var response = await Http.GetAsync(
+                    LatestYtDlpUrl,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    token);
+                response.EnsureSuccessStatusCode();
+
+                var total = response.Content.Headers.ContentLength;
+                {
+                    await using var input = await response.Content.ReadAsStreamAsync(token);
+                    await using var output = new FileStream(
+                        tempPath,
+                        FileMode.Create,
+                        FileAccess.Write,
+                        FileShare.None,
+                        81920,
+                        useAsync: true);
+
+                    var buffer = new byte[81920];
+                    long downloaded = 0;
+                    while (true)
+                    {
+                        var read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), token);
+                        if (read == 0)
+                            break;
+
+                        await output.WriteAsync(buffer.AsMemory(0, read), token);
+                        downloaded += read;
+
+                        if (total is > 0)
+                        {
+                            var percent = (int)Math.Clamp(downloaded * 100 / total.Value, 0, 100);
+                            SetProgress(percent);
+                            SetStatus($"Обновляю yt-dlp: {percent}%");
+                        }
+                    }
+
+                    await output.FlushAsync(token);
+                }
+
+                if (!File.Exists(tempPath) || new FileInfo(tempPath).Length <= 1_000_000)
+                    throw new InvalidOperationException(
+                        "Новая версия yt-dlp скачалась некорректно или была заблокирована.");
+
+                File.Move(tempPath, YtDlpPath, overwrite: true);
+                File.WriteAllText(
+                    YtDlpUpdateMarkerPath,
+                    DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+
+                AppendLog($"yt-dlp ready: {YtDlpPath}");
+                SetProgress(0);
+                SetStatus("Готово к работе.");
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                        File.Delete(tempPath);
+                }
+                catch
+                {
+                    // Не мешаем обработке основной ошибки.
+                }
+
+                if (!hadWorkingVersion || !IsValidYtDlpFile())
+                    throw;
+
+                // Если сеть или GitHub временно недоступны, рабочую локальную
+                // версию не удаляем и разрешаем продолжить скачивание.
+                File.WriteAllText(
+                    YtDlpUpdateMarkerPath,
+                    DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                AppendLog("Обновление yt-dlp не удалось. Используется текущая рабочая версия.");
+                SetProgress(0);
+            }
+        }
+        finally
+        {
+            _ytDlpUpdateLock.Release();
+        }
     }
 
     private async Task DownloadAsync()
@@ -211,7 +404,8 @@ public sealed class MainForm : Form
 
         try
         {
-            EnsureToolsExist();
+            EnsureMediaToolsExist();
+            await EnsureYtDlpUpToDateAsync(_cts!.Token, forceCheck: false);
 
             var filesBeforeDownload = Directory
                 .EnumerateFiles(folder)
@@ -242,6 +436,15 @@ public sealed class MainForm : Form
             AppendLog("");
             AppendLog("Starting yt-dlp...");
             var result = await RunProcessAsync(YtDlpPath, arguments, _cts!.Token, ParseProgress);
+
+            if (result.ExitCode != 0 && result.OutputLines.Any(line =>
+                    line.Contains("Unable to extract universal data for rehydration", StringComparison.OrdinalIgnoreCase)))
+            {
+                AppendLog("TikTok extractor error detected. Forcing yt-dlp update and retrying once...");
+                await EnsureYtDlpUpToDateAsync(_cts.Token, forceCheck: true);
+                result = await RunProcessAsync(YtDlpPath, arguments, _cts.Token, ParseProgress);
+            }
+
             if (result.ExitCode != 0)
                 throw new InvalidOperationException($"yt-dlp завершился с кодом {result.ExitCode}. Причина показана в логе.");
 
@@ -548,7 +751,8 @@ public sealed class MainForm : Form
         BeginOperation();
         try
         {
-            EnsureToolsExist();
+            EnsureMediaToolsExist();
+            await EnsureYtDlpUpToDateAsync(_cts!.Token, forceCheck: false);
             var arguments = new List<string> { "--no-playlist", "--newline", "-F" };
             if (_cookiesBox.Checked) { arguments.Add("--cookies-from-browser"); arguments.Add("chrome"); }
             arguments.Add(url);
